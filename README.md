@@ -2,21 +2,22 @@
 
 Eigenständiges JUCE/VST3-Laborplugin für Cubase (Windows x64).
 
-## V0.2 – Funktionsumfang
-- Spektral selektive Triggererkennung mit 16 logarithmischen FFT-Merkmalsbändern, Transientenprüfung und Pegelschwelle.
-- LEARN: bis zu 8 Anschläge einlernen; REF-MATCH bewertet die Kosinusähnlichkeit der normalisierten Spektralmerkmale.
-- Eine zentrale Triggerfreigabe steuert LED, MIDI-Noten und Sample-Player.
-- MIDI-Out mit Kanal, Note und anschlagabhängiger Velocity. Note Off folgt genau einen Audio-Sample nach Note On (auch über Blockgrenzen).
-- Retrigger-Sperrzeit 1–300 ms (Voreinstellung 50 ms). Für Flams entsprechend verkürzen.
-- Polyphoner One-Shot-WAV-Player (8 Stimmen) mit direkter Dateiauswahl (LOAD WAV), festem Ordner (FOLDER), Ladezustandsanzeige, Volume, Pitch und Polarität.
+## V0.3 – Funktionsumfang und Detektor
+- Samplegenaue, stereo-energieabhängige Transientenerkennung: schnelle 0,5-ms-Hüllkurve, verzögerte Peak-Referenz und Hysterese zur Wiederfreigabe nach einem Anschlag.
+- Separate adaptive Spektralbewertung eines anschlagbezogenen Fensters (16 logarithmische FFT-Bänder). Die FFT kann keine zusätzlichen Ereignisse im Ausklang auslösen.
+- 12 ms feste interne Verzögerung (auf ganze Samples gerundet, an den Host gemeldet), mit synchroner Dry-, Sample- und MIDI-Ausgabe. Cubase-Audiolatenzkompensation und MIDI-Routing müssen im Host geprüft werden.
+- Retrigger 1–300 ms, neuer Default 15 ms; nur akzeptierte Treffer aktivieren die Sperre. Vorhandene Instanzen behalten gespeicherte Parameterwerte.
+- MATCH neuer Default 85 %. LEARN sammelt bis zu acht Anschläge. Alte Lernprofile sind mit der neuen Fensterung nicht kompatibel und werden verworfen.
+- MIDI Note Off folgt genau einen Audio-Sample nach Note On (auch über Blockgrenzen).
+- Polyphoner One-Shot-WAV-Player (8 Stimmen) mit LOAD WAV, FOLDER, Ladezustandsanzeige, Volume, Pitch und Polarität.
 - Diagnose: Kandidaten, Trigger, verworfene Kandidaten, Match-Wert.
 - State-Persistenz für Parameter, Lernprofil und Dateiauswahl.
 
 ### Teststatus
-Der Code ist eine erste **experimentelle** Fassung, keine validierte Transientenerkennung. In V0.2 fehlen explizites Look-Ahead, Multi-Template-Lernen, einstellbare Dry/Wet-Mischung und zeitliche Spektralverläufe. Ereignisse werden weiterhin auf FFT-Hops von 256 Samples quantisiert (5,33 ms bei 48 kHz). Die kurze MIDI-Notendauer garantiert nicht die getrennte Erkennung sehr enger Flams. Fehltrigger/Ghostnotes müssen anhand von Schlagzeugspuren überprüft werden.
+Der isolierte C++-Transientendetektor wurde mit einem privaten Testsignal des Nutzers geprüft. Fünf Hauptanschläge einschließlich eines 43-ms-Flams wurden bei -29,1 dB erkannt; ein vorheriger Fehltrigger entfiel. Die spektrale Bewertung und feste Timing-Kompensation müssen als vollständiges Plugin im Host getestet werden. Die Daten bleiben außerhalb des öffentlichen Repositorys.
 
 ## Build
 GitHub Actions `Windows VST3` baut mit JUCE 8.0.10 und Visual Studio 2022.
 Lokal: `cmake -S . -B build -A x64`, danach `cmake --build build --config Release`.
 
-VST3 in Cubase als **Audioeffekt** laden. MIDI-Out des Plugins wird angeboten, aber das Routing zum Zielinstrument hängt von Cubase ab. Dynamic-Shelf wird nicht verändert.
+VST3 in Cubase als **Audioeffekt** laden. MIDI-Out des Plugins wird angeboten, aber Routing und eventuelle MIDI-Zeitkompensation hängen von Cubase ab. Dynamic-Shelf wird nicht verändert.

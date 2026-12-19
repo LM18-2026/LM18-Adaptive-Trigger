@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include "TransientDetector.h"
 
 class AdaptiveTriggerAudioProcessor final : public juce::AudioProcessor, private juce::AsyncUpdater
 {
@@ -45,20 +46,20 @@ public:
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout makeLayout();
-    static constexpr int fftSize = 1024, hopSize = 256, bandCount = 16, voiceCount = 8;
+    static constexpr int fftSize = 1024, bandCount = 16, voiceCount = 8;
     juce::dsp::FFT fft { 10 };
-    juce::dsp::WindowingFunction<float> fftWindow { fftSize, juce::dsp::WindowingFunction<float>::hann };
-    std::array<float, fftSize> circular {};
+    TransientDetector detector;
+    juce::AudioBuffer<float> dryDelay;
+    std::vector<char> pendingOnsets;
+    std::array<float, fftSize> featureWindow {};
     std::array<float, fftSize * 2> fftWork {};
-    std::array<float, bandCount> previousBands {};
+    int delayLength=0, delayPosition=0, featureLength=0;
     std::array<std::atomic<float>, bandCount> templateBands {};
     std::atomic<bool> learning { false }, resetRequested { false };
     std::atomic<int> learnedCount { 0 }, triggers { 0 }, candidates { 0 }, rejected { 0 };
     std::atomic<float> lastMatch { 0.0f };
-    int circularPosition = 0, hopPosition = 0, retriggerSamples = 0;
-    float previousRms = 0.0f;
+    int retriggerSamples = 0;
     double hostSampleRate = 48000.0;
-    float peakScale = 1.0f;
     int noteOffCountdown = -1;
     int activeNote = 38, activeChannel = 1;
 
@@ -80,7 +81,7 @@ private:
     juce::String folderPath, filePath;
     juce::CriticalSection filePathLock;
 
-    void analyse(int sampleOffset, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
+    void analyse(int sampleOffset, int channels, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
     void trigger(int sampleOffset, float level, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
     void renderVoices(juce::AudioBuffer<float>&, int sampleOffset);
     void handleAsyncUpdate() override;

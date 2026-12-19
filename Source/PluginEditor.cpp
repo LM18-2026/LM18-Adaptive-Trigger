@@ -154,7 +154,7 @@ void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(22.f);
     g.drawText("LM18 - ADAPTIVE TRIGGER",22,12,580,40,juce::Justification::centredLeft);
     g.setFont(13.f);
-    g.drawText("V0.2",700,18,65,30,juce::Justification::centredRight);
+    g.drawText("V0.3",700,18,65,30,juce::Justification::centredRight);
     g.setColour(juce::Colour(0xff52565a));
     g.drawRoundedRectangle(16.f,65.f,748.f,250.f,6.f,1.f);
     g.drawRoundedRectangle(16.f,326.f,748.f,91.f,6.f,1.f);
