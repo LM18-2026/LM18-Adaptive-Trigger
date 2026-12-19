@@ -62,22 +62,26 @@ private:
     int noteOffCountdown = -1;
     int activeNote = 38, activeChannel = 1;
 
+    struct SampleData
+    {
+        juce::AudioBuffer<float> audio;
+        double sourceRate = 48000.0;
+    };
     struct Voice
     {
-        std::shared_ptr<const juce::AudioBuffer<float>> data;
+        std::shared_ptr<const SampleData> data;
         double position = 0.0, increment = 1.0;
         float gain = 1.0f;
     };
     std::array<Voice, voiceCount> voices;
     size_t nextVoice = 0;
-    std::shared_ptr<const juce::AudioBuffer<float>> sampleAudio;
-    std::atomic<double> sampleSourceRate { 48000.0 };
+    std::shared_ptr<const SampleData> sampleAudio;
     juce::AudioFormatManager audioFormats;
     juce::String folderPath, filePath;
     juce::CriticalSection filePathLock;
 
-    void analyse(int sampleOffset, juce::MidiBuffer&, const std::shared_ptr<const juce::AudioBuffer<float>>&);
-    void trigger(int sampleOffset, float level, juce::MidiBuffer&, const std::shared_ptr<const juce::AudioBuffer<float>>&);
+    void analyse(int sampleOffset, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
+    void trigger(int sampleOffset, float level, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
     void renderVoices(juce::AudioBuffer<float>&, int sampleOffset);
     void handleAsyncUpdate() override;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AdaptiveTriggerAudioProcessor)

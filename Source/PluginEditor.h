@@ -26,10 +26,10 @@ private:
     };
     AdaptiveTriggerAudioProcessor& processor;
     TriggerLamp lamp;
-    juce::TextButton learnButton{"LEARN"}, resetButton{"RESET"}, folderButton{"FOLDER..."};
+    juce::TextButton learnButton{"LEARN"}, resetButton{"RESET"}, folderButton{"FOLDER..."}, fileButton{"LOAD WAV..."};
     juce::ToggleButton midiOn{"MIDI OUT"}, sampleOn{"SAMPLE"}, polarity{"POLARITY Ø"};
     juce::ComboBox sampleList;
-    juce::Label learnStatus, diagnosticStatus, folderStatus;
+    juce::Label learnStatus, diagnosticStatus, folderStatus, sampleStatus;
     std::array<juce::Slider,7> knobs;
     std::array<juce::Label,7> knobLabels;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,7> knobAttachments;
@@ -41,5 +41,9 @@ private:
     double flashUntil=0.0;
     void timerCallback() override;
     void refreshSamples();
+    void chooseFolder();
+    void chooseFile();
+    void importSample(const juce::File&);
+    void setChooserActive(bool);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AdaptiveTriggerAudioProcessorEditor)
 };

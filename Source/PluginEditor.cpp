@@ -3,11 +3,11 @@
 AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(AdaptiveTriggerAudioProcessor& p)
 : juce::AudioProcessorEditor(&p), processor(p)
 {
-    setSize(780,570);
+    setSize(780,620);
     addAndMakeVisible(lamp);
-    for(auto* b:{&learnButton,&resetButton,&folderButton}) addAndMakeVisible(*b);
+    for(auto* b:{&learnButton,&resetButton,&folderButton,&fileButton}) addAndMakeVisible(*b);
     for(auto* b:{&midiOn,&sampleOn,&polarity}) addAndMakeVisible(*b);
-    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus}) {
+    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus,&sampleStatus}) {
         addAndMakeVisible(*l);
         l->setColour(juce::Label::textColourId,juce::Colours::lightgrey);
     }
@@ -33,26 +33,14 @@ AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(Adaptiv
     learnButton.onClick=[this] { processor.beginLearning(); };
     resetButton.onClick=[this] { processor.resetLearning(); };
     currentFolder=p.getSampleFolder();
-    folderButton.onClick=[this] {
-        auto initial=currentFolder.isDirectory()?currentFolder:
-                     juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-        chooser=std::make_unique<juce::FileChooser>("Choose fixed sample folder",initial,juce::String{});
-        auto safe=juce::Component::SafePointer<AdaptiveTriggerAudioProcessorEditor>(this);
-        chooser->launchAsync(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectDirectories,
-          [safe](const juce::FileChooser& f) {
-            if(safe==nullptr) return;
-            auto dir=f.getResult();
-            if(dir.isDirectory()) {
-                safe->currentFolder=dir;
-                safe->processor.setSampleFolder(dir);
-                safe->refreshSamples();
-            }
-          });
-    };
+    folderButton.onClick=[this] { chooseFolder(); };
+    fileButton.onClick=[this] { chooseFile(); };
+    sampleList.setTextWhenNothingSelected("Choose a WAV sample");
+    sampleList.setTextWhenNoChoicesAvailable("No WAV files in fixed folder");
     sampleList.onChange=[this] {
         const int index=sampleList.getSelectedId()-1;
         if(juce::isPositiveAndBelow(index,displayedFiles.size()))
-            processor.loadSample(displayedFiles.getReference(index));
+            importSample(displayedFiles.getReference(index));
     };
     refreshSamples();
     seenTriggers=p.getTriggerCount();
@@ -61,20 +49,86 @@ AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(Adaptiv
 
 AdaptiveTriggerAudioProcessorEditor::~AdaptiveTriggerAudioProcessorEditor() { stopTimer(); }
 
+void AdaptiveTriggerAudioProcessorEditor::setChooserActive(bool active)
+{
+    folderButton.setEnabled(!active);
+    fileButton.setEnabled(!active);
+    sampleList.setEnabled(!active);
+}
+
+void AdaptiveTriggerAudioProcessorEditor::chooseFolder()
+{
+    const auto initial=currentFolder.isDirectory()?currentFolder:
+                       juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    // Use JUCE's non-native browser to avoid a native dialog hidden behind the host.
+    chooser=std::make_unique<juce::FileChooser>("Choose fixed sample folder",initial,"*",false,false,this);
+    setChooserActive(true);
+    auto safe=juce::Component::SafePointer<AdaptiveTriggerAudioProcessorEditor>(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectDirectories,
+        [safe](const juce::FileChooser& f) {
+            if(safe==nullptr) return;
+            const auto dir=f.getResult();
+            safe->setChooserActive(false);
+            if(dir.isDirectory()) {
+                safe->currentFolder=dir;
+                safe->processor.setSampleFolder(dir);
+                safe->refreshSamples();
+            }
+        });
+}
+
+void AdaptiveTriggerAudioProcessorEditor::chooseFile()
+{
+    auto initial=processor.getSampleFile().getParentDirectory();
+    if(!initial.isDirectory()) initial=currentFolder.isDirectory()?currentFolder:
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    chooser=std::make_unique<juce::FileChooser>("Load WAV sample",initial,"*.wav;*.WAV",false,false,this);
+    setChooserActive(true);
+    auto safe=juce::Component::SafePointer<AdaptiveTriggerAudioProcessorEditor>(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& f) {
+            if(safe==nullptr) return;
+            const auto file=f.getResult();
+            safe->setChooserActive(false);
+            if(file!=juce::File{}) safe->importSample(file);
+        });
+}
+
+void AdaptiveTriggerAudioProcessorEditor::importSample(const juce::File& file)
+{
+    // Copy the path; refreshSamples may invalidate the original array element.
+    const auto selected=file;
+    const bool loaded=processor.loadSample(selected);
+    refreshSamples();
+    sampleStatus.setText(loaded?"Loaded: "+selected.getFileName():
+                                "Load failed: "+selected.getFileName(),juce::dontSendNotification);
+    sampleStatus.setColour(juce::Label::textColourId,
+                           loaded?juce::Colours::lightgreen:juce::Colours::salmon);
+}
+
 void AdaptiveTriggerAudioProcessorEditor::refreshSamples()
 {
     sampleList.clear(juce::dontSendNotification);
     displayedFiles.clear();
     if(currentFolder.isDirectory())
-        displayedFiles=currentFolder.findChildFiles(juce::File::findFiles,false,"*.wav");
+        displayedFiles=currentFolder.findChildFiles(juce::File::findFiles,false,"*.wav;*.WAV");
     const auto selected=processor.getSampleFile();
+    // Directly imported files appear in the selector even outside the fixed folder.
+    if(selected.existsAsFile() && !displayedFiles.contains(selected))
+        displayedFiles.add(selected);
     int selectedId=0;
     for(int i=0;i<displayedFiles.size();++i) {
         sampleList.addItem(displayedFiles.getReference(i).getFileName(),i+1);
         if(displayedFiles.getReference(i)==selected) selectedId=i+1;
     }
     sampleList.setSelectedId(selectedId,juce::dontSendNotification);
-    folderStatus.setText(currentFolder.isDirectory()?currentFolder.getFullPathName():"No sample folder selected",juce::dontSendNotification);
+    folderStatus.setText(currentFolder.isDirectory()?currentFolder.getFullPathName():"No fixed folder",juce::dontSendNotification);
+    folderStatus.setTooltip(currentFolder.getFullPathName());
+    sampleStatus.setText(selected==juce::File{}?"No sample selected":
+        selected.existsAsFile()?"Selected: "+selected.getFileName():"Missing: "+selected.getFileName(),
+        juce::dontSendNotification);
+    sampleStatus.setColour(juce::Label::textColourId,juce::Colours::lightgrey);
+    sampleStatus.setTooltip(selected.getFullPathName());
 }
 
 void AdaptiveTriggerAudioProcessorEditor::timerCallback()
@@ -100,11 +154,11 @@ void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(22.f);
     g.drawText("LM18 - ADAPTIVE TRIGGER",22,12,580,40,juce::Justification::centredLeft);
     g.setFont(13.f);
-    g.drawText("V0.1",700,18,65,30,juce::Justification::centredRight);
+    g.drawText("V0.2",700,18,65,30,juce::Justification::centredRight);
     g.setColour(juce::Colour(0xff52565a));
     g.drawRoundedRectangle(16.f,65.f,748.f,250.f,6.f,1.f);
     g.drawRoundedRectangle(16.f,326.f,748.f,91.f,6.f,1.f);
-    g.drawRoundedRectangle(16.f,428.f,748.f,126.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,428.f,748.f,176.f,6.f,1.f);
     g.setColour(juce::Colour(0xffaeb9c4));
     g.setFont(13.f);
     g.drawText("DETECTION",28,68,200,20,juce::Justification::centredLeft);
@@ -133,12 +187,14 @@ void AdaptiveTriggerAudioProcessorEditor::resized()
     }
     sampleOn.setBounds(29,459,105,24);
     polarity.setBounds(140,459,120,24);
-    folderButton.setBounds(273,455,110,28);
-    folderStatus.setBounds(390,455,358,28);
-    sampleList.setBounds(31,497,258,26);
+    folderButton.setBounds(273,455,100,28);
+    fileButton.setBounds(381,455,105,28);
+    folderStatus.setBounds(494,455,254,28);
+    sampleList.setBounds(31,510,265,28);
+    sampleStatus.setBounds(31,546,265,28);
     for(int i=3;i<5;++i) {
         const int x=330+(i-3)*195;
-        knobLabels[(size_t)i].setBounds(x,470,140,21);
-        knobs[(size_t)i].setBounds(x+20,489,110,64);
+        knobLabels[(size_t)i].setBounds(x,499,140,21);
+        knobs[(size_t)i].setBounds(x+20,520,110,74);
     }
 }

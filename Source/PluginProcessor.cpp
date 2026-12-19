@@ -15,7 +15,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdaptiveTriggerAudioProcesso
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"threshold",1}, "Threshold", Range(-60.f,0.f,0.1f), -40.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"match",1}, "Match", Range(0.f,100.f,0.1f), 80.f));
-    p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"retrigger",1}, "Retrigger ms", Range(10.f,300.f,0.1f), 50.f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"retrigger",1}, "Retrigger ms", Range(1.f,300.f,0.1f), 50.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"volume",1}, "Sample Volume dB", Range(-60.f,18.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"pitch",1}, "Sample Pitch", Range(-12.f,12.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"polarity",1}, "Invert sample polarity", false));
@@ -51,7 +51,7 @@ void AdaptiveTriggerAudioProcessor::prepareToPlay(double sr, int)
     previousRms=0.f;
     noteOffCountdown=-1;
     for (auto& v:voices) v={};
-    setLatencySamples(0); // V0.1 analyses in 256-sample hops; no look-ahead yet.
+    setLatencySamples(0); // Analysis uses 256-sample hops; no look-ahead yet.
 }
 
 void AdaptiveTriggerAudioProcessor::beginLearning()
@@ -67,7 +67,7 @@ void AdaptiveTriggerAudioProcessor::resetLearning()
 }
 
 void AdaptiveTriggerAudioProcessor::analyse(int offset, juce::MidiBuffer& midi,
-    const std::shared_ptr<const juce::AudioBuffer<float>>& sample)
+    const std::shared_ptr<const SampleData>& sample)
 {
     // Reconstruct contiguous recent audio from circular buffer.
     for (int i=0;i<fftSize;++i)
@@ -136,7 +136,7 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset, juce::MidiBuffer& midi,
 }
 
 void AdaptiveTriggerAudioProcessor::trigger(int offset,float level,juce::MidiBuffer& midi,
-    const std::shared_ptr<const juce::AudioBuffer<float>>& sample)
+    const std::shared_ptr<const SampleData>& sample)
 {
     triggers.fetch_add(1);
     if (param(parameters,"midiOn")>0.5f) {
@@ -147,13 +147,13 @@ void AdaptiveTriggerAudioProcessor::trigger(int offset,float level,juce::MidiBuf
         const float db=juce::Decibels::gainToDecibels(juce::jmax(level,minimumSignal),-80.f);
         const auto vel=(juce::uint8)juce::jlimit(1,127,(int)std::round(1.f+(db+55.f)*126.f/55.f));
         midi.addEvent(juce::MidiMessage::noteOn(activeChannel,activeNote,vel),offset);
-        noteOffCountdown=(int)(hostSampleRate*0.04);
+        noteOffCountdown=1; // End this note at the next audio sample.
     }
-    if (sample && sample->getNumSamples()>1 && param(parameters,"sampleOn")>0.5f) {
+    if (sample && sample->audio.getNumSamples()>1 && param(parameters,"sampleOn")>0.5f) {
         auto& v=voices[nextVoice++%voiceCount];
         v.data=sample;
         v.position=0.;
-        v.increment=sampleSourceRate.load()/hostSampleRate*std::pow(2.,param(parameters,"pitch")/12.);
+        v.increment=sample->sourceRate/hostSampleRate*std::pow(2.,param(parameters,"pitch")/12.);
         v.gain=juce::Decibels::decibelsToGain(param(parameters,"volume"))
                *(param(parameters,"polarity")>0.5f?-1.f:1.f);
     }
@@ -163,14 +163,14 @@ void AdaptiveTriggerAudioProcessor::renderVoices(juce::AudioBuffer<float>& buffe
 {
     for(auto& v:voices) {
         if(!v.data) continue;
-        const int count=v.data->getNumSamples();
+        const int count=v.data->audio.getNumSamples();
         if(v.position+1>=count) { v.data.reset(); continue; }
         const int pos=(int)v.position;
         const float fraction=(float)(v.position-pos);
         for(int ch=0;ch<buffer.getNumChannels();++ch) {
-            const int sourceChannel=juce::jmin(ch,v.data->getNumChannels()-1);
-            const float a=v.data->getSample(sourceChannel,pos);
-            const float b=v.data->getSample(sourceChannel,pos+1);
+            const int sourceChannel=juce::jmin(ch,v.data->audio.getNumChannels()-1);
+            const float a=v.data->audio.getSample(sourceChannel,pos);
+            const float b=v.data->audio.getSample(sourceChannel,pos+1);
             buffer.addSample(ch,index,(a+(b-a)*fraction)*v.gain);
         }
         v.position+=v.increment;
@@ -197,13 +197,15 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
         circular[(size_t)circularPosition]=mono;
         circularPosition=(circularPosition+1)%fftSize;
         if(retriggerSamples>0) --retriggerSamples;
-        if(++hopPosition>=hopSize) {
-            hopPosition=0;
-            analyse(i,midi,sample);
-        }
+        // Flush the pending Note Off before analysis can emit a new Note On.
+        // This also handles a Note On at the final sample of the previous block.
         if(noteOffCountdown>=0 && --noteOffCountdown<=0) {
             midi.addEvent(juce::MidiMessage::noteOff(activeChannel,activeNote),i);
             noteOffCountdown=-1;
+        }
+        if(++hopPosition>=hopSize) {
+            hopPosition=0;
+            analyse(i,midi,sample);
         }
         renderVoices(buffer,i);
     }
@@ -231,12 +233,15 @@ bool AdaptiveTriggerAudioProcessor::loadSample(const juce::File& f)
 {
     if(!f.existsAsFile()) return false;
     std::unique_ptr<juce::AudioFormatReader> reader(audioFormats.createReaderFor(f));
-    if(!reader || reader->lengthInSamples<2 || reader->lengthInSamples>20000000) return false;
+    if(!reader || reader->numChannels==0 || !std::isfinite(reader->sampleRate)
+       || reader->sampleRate<=0 || reader->lengthInSamples<2 || reader->lengthInSamples>20000000) return false;
     const auto frames=(int)reader->lengthInSamples;
-    auto data=std::make_shared<juce::AudioBuffer<float>>(juce::jmin(reader->numChannels,2u),frames);
-    if(!reader->read(data.get(),0,frames,0,true,true)) return false;
-    sampleSourceRate.store(reader->sampleRate);
-    std::shared_ptr<const juce::AudioBuffer<float>> ready=data;
+    auto data=std::make_shared<SampleData>();
+    data->audio.setSize((int)juce::jmin(reader->numChannels,2u),frames);
+    data->sourceRate=reader->sampleRate;
+    if(!reader->read(&data->audio,0,frames,0,true,true)) return false;
+    // Publish the samples and their source rate as one immutable object.
+    std::shared_ptr<const SampleData> ready=data;
     std::atomic_store_explicit(&sampleAudio,ready,std::memory_order_release);
     const juce::ScopedLock lock(filePathLock);
     filePath=f.getFullPathName();
