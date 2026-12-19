@@ -16,6 +16,7 @@ juce_add_plugin(LM18AdaptiveTrigger
  IS_MIDI_EFFECT FALSE
  COPY_PLUGIN_AFTER_BUILD FALSE
 )
+juce_generate_juce_header(LM18AdaptiveTrigger)
 target_sources(LM18AdaptiveTrigger PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)
 target_compile_features(LM18AdaptiveTrigger PRIVATE cxx_std_17)
 target_compile_definitions(LM18AdaptiveTrigger PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
