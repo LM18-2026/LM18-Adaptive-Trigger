@@ -1,0 +1,44 @@
+#pragma once
+#include "PluginProcessor.h"
+#include <array>
+
+class AdaptiveTriggerAudioProcessorEditor final : public juce::AudioProcessorEditor, private juce::Timer
+{
+public:
+    explicit AdaptiveTriggerAudioProcessorEditor(AdaptiveTriggerAudioProcessor&);
+    ~AdaptiveTriggerAudioProcessorEditor() override;
+    void paint(juce::Graphics&) override;
+    void resized() override;
+private:
+    class TriggerLamp final : public juce::Component {
+    public:
+        void setActive(bool on) { if(active!=on){ active=on; repaint(); } }
+        void paint(juce::Graphics& g) override {
+            auto b=getLocalBounds().toFloat().reduced(6.f);
+            g.setColour(juce::Colours::black.withAlpha(.6f));
+            g.fillEllipse(b.expanded(4.f));
+            g.setColour(active?juce::Colour(0xffff3737):juce::Colour(0xff441719));
+            g.fillEllipse(b);
+            g.setColour(active?juce::Colours::white.withAlpha(.9f):juce::Colours::grey.withAlpha(.4f));
+            g.drawEllipse(b,3.f);
+        }
+    };
+    AdaptiveTriggerAudioProcessor& processor;
+    TriggerLamp lamp;
+    juce::TextButton learnButton{"LEARN"}, resetButton{"RESET"}, folderButton{"FOLDER..."};
+    juce::ToggleButton midiOn{"MIDI OUT"}, sampleOn{"SAMPLE"}, polarity{"POLARITY Ø"};
+    juce::ComboBox sampleList;
+    juce::Label learnStatus, diagnosticStatus, folderStatus;
+    std::array<juce::Slider,7> knobs;
+    std::array<juce::Label,7> knobLabels;
+    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,7> knobAttachments;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment, sampleAttachment, polarityAttachment;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Array<juce::File> displayedFiles;
+    juce::File currentFolder;
+    int seenTriggers=0;
+    double flashUntil=0.0;
+    void timerCallback() override;
+    void refreshSamples();
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AdaptiveTriggerAudioProcessorEditor)
+};
