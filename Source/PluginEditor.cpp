@@ -3,15 +3,22 @@
 AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(AdaptiveTriggerAudioProcessor& p)
 : juce::AudioProcessorEditor(&p), processor(p)
 {
-    setSize(780,840);
+    setSize(780,895);
     addAndMakeVisible(lamp);
     for(auto* b:{&learnButton,&resetButton,&folderButton,&fileButton,&clearTraceButton}) addAndMakeVisible(*b);
-    for(auto* b:{&midiOn,&sampleOn,&polarity,&matchOn,&flamMode}) addAndMakeVisible(*b);
-    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus,&sampleStatus,&effectiveHold}) {
+    for(auto* b:{&midiOn,&sampleOn,&polarity,&matchOn,&flamMode,&levelOn}) addAndMakeVisible(*b);
+    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus,&sampleStatus,&effectiveHold,&toleranceLabel,&levelStatus,&levelRejectStatus}) {
         addAndMakeVisible(*l);
         l->setColour(juce::Label::textColourId,juce::Colours::lightgrey);
     }
     addAndMakeVisible(sampleList);
+    addAndMakeVisible(levelTolerance);
+    toleranceLabel.setText("LEVEL TOLERANCE (dB)",juce::dontSendNotification);
+    levelTolerance.setSliderStyle(juce::Slider::LinearHorizontal);
+    levelTolerance.setTextBoxStyle(juce::Slider::TextBoxRight,false,75,22);
+    levelTolerance.setTextValueSuffix(" dB");
+    levelToleranceAttachment=std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.parameters,"levelTolerance",levelTolerance);
+    levelAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"levelOn",levelOn);
     addAndMakeVisible(traceView);
     traceView.setMultiLine(true);
     traceView.setReadOnly(true);
@@ -157,6 +164,15 @@ void AdaptiveTriggerAudioProcessorEditor::timerCallback()
     effectiveHold.setText("Match: "+juce::String(processor.getLastMatch(),1)+" %"
         +"     Effective retrigger: "+juce::String(processor.getEffectiveRetriggerMs(),1)+" ms"
         +"     Templates: "+juce::String(processor.getIndividualTemplateCount()),juce::dontSendNotification);
+    const int levelCount=processor.getLevelLearnedCount();
+    juce::String levelText;
+    if(processor.isLearning()) levelText="Learning levels: "+juce::String(levelCount)+"/8";
+    else if(!levelOn.getToggleState()) levelText="Level gate OFF";
+    else if(!processor.isLevelGateActive()) levelText="LEARN required (no level profile)";
+    else levelText="Ref: "+juce::String(processor.getLearnedLevelDb(),1)+" dBFS   Floor: "
+                     +juce::String(processor.getLevelFloorDb(),1)+" dBFS";
+    levelStatus.setText(levelText,juce::dontSendNotification);
+    levelRejectStatus.setText("Level rejects: "+juce::String(processor.getLevelRejectedCount()),juce::dontSendNotification);
     const auto newTrace=processor.getTraceText();
     if(newTrace!=lastTrace) {
         traceView.setText(newTrace,false);
@@ -171,18 +187,18 @@ void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(22.f);
     g.drawText("LM18 - ADAPTIVE TRIGGER",22,12,580,40,juce::Justification::centredLeft);
     g.setFont(13.f);
-    g.drawText("V0.4",700,18,65,30,juce::Justification::centredRight);
+    g.drawText("V0.5",700,18,65,30,juce::Justification::centredRight);
     g.setColour(juce::Colour(0xff52565a));
-    g.drawRoundedRectangle(16.f,65.f,748.f,250.f,6.f,1.f);
-    g.drawRoundedRectangle(16.f,326.f,748.f,91.f,6.f,1.f);
-    g.drawRoundedRectangle(16.f,428.f,748.f,176.f,6.f,1.f);
-    g.drawRoundedRectangle(16.f,615.f,748.f,209.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,65.f,748.f,305.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,381.f,748.f,91.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,483.f,748.f,176.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,670.f,748.f,209.f,6.f,1.f);
     g.setColour(juce::Colour(0xffaeb9c4));
     g.setFont(13.f);
     g.drawText("DETECTION",28,68,200,20,juce::Justification::centredLeft);
-    g.drawText("MIDI OUTPUT",28,330,200,20,juce::Justification::centredLeft);
-    g.drawText("SAMPLE PLAYER",28,432,200,20,juce::Justification::centredLeft);
-    g.drawText("EVENT LOG  (newest first; time since processing start)",28,620,510,24,juce::Justification::centredLeft);
+    g.drawText("MIDI OUTPUT",28,385,200,20,juce::Justification::centredLeft);
+    g.drawText("SAMPLE PLAYER",28,487,200,20,juce::Justification::centredLeft);
+    g.drawText("EVENT LOG  (newest first; time since processing start)",28,675,510,24,juce::Justification::centredLeft);
 }
 
 void AdaptiveTriggerAudioProcessorEditor::resized()
@@ -195,30 +211,35 @@ void AdaptiveTriggerAudioProcessorEditor::resized()
     effectiveHold.setBounds(178,166,570,24);
     matchOn.setBounds(382,191,155,20);
     flamMode.setBounds(566,191,135,20);
-    clearTraceButton.setBounds(638,620,110,26);
-    traceView.setBounds(28,651,724,163);
+    clearTraceButton.setBounds(638,675,110,26);
+    traceView.setBounds(28,706,724,163);
+    levelOn.setBounds(30,326,150,28);
+    toleranceLabel.setBounds(190,313,240,20);
+    levelTolerance.setBounds(190,335,240,27);
+    levelStatus.setBounds(445,316,305,23);
+    levelRejectStatus.setBounds(445,339,305,23);
 
     for(int i=0;i<3;++i) {
         const int x=194+i*185;
         knobLabels[(size_t)i].setBounds(x,213,147,20);
         knobs[(size_t)i].setBounds(x+19,233,110,78);
     }
-    midiOn.setBounds(30,359,110,30);
+    midiOn.setBounds(30,414,110,30);
     for(int i=5;i<7;++i) {
         const int x=176+(i-5)*159;
-        knobLabels[(size_t)i].setBounds(x,344,120,21);
-        knobs[(size_t)i].setBounds(x+10,364,100,51);
+        knobLabels[(size_t)i].setBounds(x,399,120,21);
+        knobs[(size_t)i].setBounds(x+10,419,100,51);
     }
-    sampleOn.setBounds(29,459,105,24);
-    polarity.setBounds(140,459,120,24);
-    folderButton.setBounds(273,455,100,28);
-    fileButton.setBounds(381,455,105,28);
-    folderStatus.setBounds(494,455,254,28);
-    sampleList.setBounds(31,510,265,28);
-    sampleStatus.setBounds(31,546,265,28);
+    sampleOn.setBounds(29,514,105,24);
+    polarity.setBounds(140,514,120,24);
+    folderButton.setBounds(273,510,100,28);
+    fileButton.setBounds(381,510,105,28);
+    folderStatus.setBounds(494,510,254,28);
+    sampleList.setBounds(31,565,265,28);
+    sampleStatus.setBounds(31,601,265,28);
     for(int i=3;i<5;++i) {
         const int x=330+(i-3)*195;
-        knobLabels[(size_t)i].setBounds(x,499,140,21);
-        knobs[(size_t)i].setBounds(x+20,520,110,74);
+        knobLabels[(size_t)i].setBounds(x,554,140,21);
+        knobs[(size_t)i].setBounds(x+20,575,110,74);
     }
 }

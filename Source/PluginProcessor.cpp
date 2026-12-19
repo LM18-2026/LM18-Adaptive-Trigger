@@ -18,6 +18,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdaptiveTriggerAudioProcesso
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"retrigger",1}, "Retrigger ms", Range(1.f,300.f,0.1f), 15.f));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"matchOn",1}, "Spectral Match", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"flamMode",1}, "Flam Mode", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"levelOn",1}, "Learned Level Reject", true));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"levelTolerance",1}, "Level Tolerance dB", Range(0.f,36.f,0.1f), 9.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"volume",1}, "Sample Volume dB", Range(-60.f,18.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"pitch",1}, "Sample Pitch", Range(-12.f,12.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"polarity",1}, "Invert sample polarity", false));
@@ -35,6 +37,7 @@ AdaptiveTriggerAudioProcessor::AdaptiveTriggerAudioProcessor()
 {
     for (auto& b : templateBands) b.store(0.f);
     for(auto& hit:individualTemplates) for(auto& b:hit) b.store(0.f);
+    for(auto& level:learnedLevels) level.store(lm18::noLevel);
     audioFormats.registerBasicFormats();
 }
 
@@ -127,6 +130,7 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
     }
     for(auto& b:bands) b/=norm;
 
+    const float rmsDb=juce::Decibels::gainToDecibels(juce::jmax(rms,minimumSignal),-160.f);
     const bool learningNow=learning.load();
     const int count=learnedCount.load();
     if(learningNow && count<8) {
@@ -135,6 +139,8 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
             templateBands[(size_t)b].store((old*count+bands[(size_t)b])/(count+1));
             individualTemplates[(size_t)count][(size_t)b].store(bands[(size_t)b]);
         }
+        learnedLevels[(size_t)count].store(rmsDb);
+        levelCount.store(count+1);
         individualCount.store(count+1);
         learnedCount.store(count+1);
         if(count+1>=8) learning.store(false);
@@ -158,14 +164,25 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
     }
     const float score=similarity*100.f;
     lastMatch.store(score);
+    const int levels=levelCount.load();
+    const bool useLevel=!learningNow && param(parameters,"levelOn")>0.5f && levels>=lm18::minLevelExamples;
+    const float referenceDb=getLearnedLevelDb();
+    const float toleranceDb=param(parameters,"levelTolerance");
+    const float floorDb=useLevel?referenceDb-toleranceDb:lm18::noLevel;
+    if(!lm18::passesLevel(rmsDb,referenceDb,toleranceDb,useLevel,levels)) {
+        rejected.fetch_add(1);
+        levelRejected.fetch_add(1);
+        recordTrace(TraceResult::level,score,rms,gapMs,floorDb);
+        return;
+    }
     if(learningNow || param(parameters,"matchOn")<0.5f || score>=param(parameters,"match")) {
         trigger(offset,rms,midi,sample);
-        recordTrace(TraceResult::accepted,score,rms,gapMs);
+        recordTrace(TraceResult::accepted,score,rms,gapMs,floorDb);
         lastAcceptedSample=processedSamples;
     } else {
         rejected.fetch_add(1);
         matchRejected.fetch_add(1);
-        recordTrace(TraceResult::match,score,rms,gapMs);
+        recordTrace(TraceResult::match,score,rms,gapMs,floorDb);
     }
 }
 
@@ -176,7 +193,26 @@ float AdaptiveTriggerAudioProcessor::getEffectiveRetriggerMs()
     return param(parameters,"flamMode")>0.5f?juce::jmin(requested,25.f):requested;
 }
 
-void AdaptiveTriggerAudioProcessor::recordTrace(TraceResult result,float score,float level,float gap)
+float AdaptiveTriggerAudioProcessor::getLearnedLevelDb() const
+{
+    std::array<float,8> values {};
+    const int count=juce::jlimit(0,8,levelCount.load());
+    for(int k=0;k<count;++k) values[(size_t)k]=learnedLevels[(size_t)k].load();
+    return lm18::medianLevel(values,count);
+}
+
+bool AdaptiveTriggerAudioProcessor::isLevelGateActive()
+{
+    return !learning.load() && levelCount.load()>=lm18::minLevelExamples
+           && param(parameters,"levelOn")>0.5f;
+}
+
+float AdaptiveTriggerAudioProcessor::getLevelFloorDb()
+{
+    return isLevelGateActive()?getLearnedLevelDb()-param(parameters,"levelTolerance"):lm18::noLevel;
+}
+
+void AdaptiveTriggerAudioProcessor::recordTrace(TraceResult result,float score,float level,float gap,float floorDb)
 {
     const int serial=traceLatest.load(std::memory_order_relaxed)+1;
     auto& slot=trace[(size_t)((serial-1)%traceCapacity)];
@@ -185,6 +221,7 @@ void AdaptiveTriggerAudioProcessor::recordTrace(TraceResult result,float score,f
     slot.gapMs.store(gap);
     slot.match.store(score);
     slot.levelDb.store(juce::Decibels::gainToDecibels(juce::jmax(level,minimumSignal),-160.f));
+    slot.floorDb.store(floorDb);
     slot.result.store((int)result);
     slot.serial.store(serial);
     traceLatest.store(serial);
@@ -194,21 +231,24 @@ juce::String AdaptiveTriggerAudioProcessor::getTraceText() const
 {
     const int newest=traceLatest.load();
     const int oldest=juce::jmax(traceFloor.load()+1,newest-traceCapacity+1);
-    juce::String result="ONSET ms     GAP ms      MATCH %     RMS dB      RESULT\n";
+    juce::String result="ONSET ms     GAP ms      MATCH %     RMS dB      FLOOR dB    RESULT\n";
     for(int serial=newest;serial>=oldest && serial>0;--serial) {
         const auto& slot=trace[(size_t)((serial-1)%traceCapacity)];
         if(slot.serial.load()!=serial) continue;
         const float time=slot.timeMs.load(),gap=slot.gapMs.load(),match=slot.match.load(),level=slot.levelDb.load();
+        const float floor=slot.floorDb.load();
         const auto decision=(TraceResult)slot.result.load();
         if(slot.serial.load()!=serial) continue;
         const auto number=[](float v,int width) { return juce::String(v,1).paddedLeft(' ',width); };
         const auto missing=[](int width) { return juce::String("--").paddedLeft(' ',width); };
         const char* status=decision==TraceResult::accepted?"TRIGGER":
                            decision==TraceResult::hold?"HOLD":
-                           decision==TraceResult::match?"MATCH REJECT":"NO SPECTRUM";
+                           decision==TraceResult::match?"MATCH REJECT":
+                           decision==TraceResult::level?"LEVEL REJECT":"NO SPECTRUM";
         result+=number(time,10)+" "+(gap>=0.f?number(gap,11):missing(11))+" "
              +(match>=0.f?number(match,12):missing(12))+" "
-             +(decision==TraceResult::hold?missing(11):number(level,11))+"  "+status+"\n";
+             +(decision==TraceResult::hold?missing(11):number(level,11))+" "
+             +(floor>lm18::noLevel?number(floor,11):missing(11))+"  "+status+"\n";
     }
     return result;
 }
@@ -262,6 +302,8 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     if(resetRequested.exchange(false)) {
         learnedCount.store(0);
         individualCount.store(0);
+        levelCount.store(0);
+        for(auto& level:learnedLevels) level.store(lm18::noLevel);
         lastMatch.store(0.f);
         for(auto& b:templateBands) b.store(0.f);
         for(auto& hit:individualTemplates) for(auto& b:hit) b.store(0.f);
@@ -354,7 +396,7 @@ void AdaptiveTriggerAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
     for(auto old=state.getChildWithName("LearnProfile");old.isValid();old=state.getChildWithName("LearnProfile"))
         state.removeChild(old,nullptr);
     juce::ValueTree profile("LearnProfile");
-    profile.setProperty("version",4,nullptr);
+    profile.setProperty("version",5,nullptr);
     profile.setProperty("count",learnedCount.load(),nullptr);
     for(int i=0;i<bandCount;++i)
         profile.setProperty("b"+juce::String(i),templateBands[(size_t)i].load(),nullptr);
@@ -364,6 +406,10 @@ void AdaptiveTriggerAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
         for(int b=0;b<bandCount;++b)
             profile.setProperty("h"+juce::String(k)+"b"+juce::String(b),
                 individualTemplates[(size_t)k][(size_t)b].load(),nullptr);
+    const int levels=juce::jlimit(0,8,levelCount.load());
+    profile.setProperty("levelCount",levels,nullptr);
+    for(int k=0;k<levels;++k)
+        profile.setProperty("level"+juce::String(k),learnedLevels[(size_t)k].load(),nullptr);
     state.addChild(profile,-1,nullptr);
     if(auto xml=state.createXml()) copyXmlToBinary(*xml,dest);
 }
@@ -377,26 +423,30 @@ void AdaptiveTriggerAudioProcessor::setStateInformation(const void* ptr,int byte
     const auto profile=tree.getChildWithName("LearnProfile");
     learning.store(false);
     const int version=profile.isValid()?(int)profile.getProperty("version",0):0;
-    const bool compatible=version==3 || version==4;
+    const bool compatible=version==3 || version==4 || version==5;
     learnedCount.store(compatible?juce::jlimit(0,8,(int)profile.getProperty("count",0)):0);
     for(int i=0;i<bandCount;++i)
         templateBands[(size_t)i].store(compatible?(float)profile.getProperty("b"+juce::String(i),0.f):0.f);
-    const int entries=version==4?juce::jlimit(0,8,(int)profile.getProperty("individualCount",0)):0;
+    const int entries=(version==4 || version==5)?juce::jlimit(0,8,(int)profile.getProperty("individualCount",0)):0;
     for(int k=0;k<8;++k)
         for(int b=0;b<bandCount;++b)
             individualTemplates[(size_t)k][(size_t)b].store(k<entries?
                 (float)profile.getProperty("h"+juce::String(k)+"b"+juce::String(b),0.f):0.f);
     individualCount.store(entries);
+    const int levels=version==5?juce::jlimit(0,8,(int)profile.getProperty("levelCount",0)):0;
+    for(int k=0;k<8;++k)
+        learnedLevels[(size_t)k].store(k<levels?(float)profile.getProperty("level"+juce::String(k),lm18::noLevel):lm18::noLevel);
+    levelCount.store(levels);
     for(auto old=tree.getChildWithName("LearnProfile");old.isValid();old=tree.getChildWithName("LearnProfile"))
         tree.removeChild(old,nullptr);
-    for(const auto* id:{"matchOn","flamMode"}) {
+    for(const auto* id:{"matchOn","flamMode","levelOn","levelTolerance"}) {
         bool found=false;
         for(const auto child:tree)
             if(child.getProperty("id").toString()==id) { found=true; break; }
         if(!found) {
             juce::ValueTree item("PARAM");
             item.setProperty("id",id,nullptr);
-            item.setProperty("value",1.f,nullptr);
+            item.setProperty("value",juce::String(id)=="levelTolerance"?9.f:1.f,nullptr);
             tree.addChild(item,-1,nullptr);
         }
     }

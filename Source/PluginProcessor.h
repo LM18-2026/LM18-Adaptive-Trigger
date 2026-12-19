@@ -5,6 +5,7 @@
 #include <memory>
 #include <cstdint>
 #include "TransientDetector.h"
+#include "LearnedLevelGate.h"
 
 class AdaptiveTriggerAudioProcessor final : public juce::AudioProcessor, private juce::AsyncUpdater
 {
@@ -42,6 +43,11 @@ public:
     int getMatchRejectedCount() const { return matchRejected.load(); }
     int getHoldRejectedCount() const { return holdRejected.load(); }
     int getIndividualTemplateCount() const { return individualCount.load(); }
+    int getLevelLearnedCount() const { return levelCount.load(); }
+    int getLevelRejectedCount() const { return levelRejected.load(); }
+    float getLearnedLevelDb() const;
+    float getLevelFloorDb();
+    bool isLevelGateActive();
     float getEffectiveRetriggerMs();
     juce::String getTraceText() const;
     void clearTrace() { traceFloor.store(traceLatest.load()); }
@@ -64,20 +70,22 @@ private:
     std::array<std::atomic<float>, bandCount> templateBands {};
     std::array<std::array<std::atomic<float>, bandCount>,8> individualTemplates {};
     std::atomic<int> individualCount { 0 };
+    std::array<std::atomic<float>,8> learnedLevels {};
+    std::atomic<int> levelCount { 0 },levelRejected { 0 };
     std::atomic<bool> learning { false }, resetRequested { false };
     std::atomic<int> learnedCount { 0 }, triggers { 0 }, candidates { 0 }, rejected { 0 };
     std::atomic<float> lastMatch { 0.0f };
     std::atomic<int> matchRejected { 0 }, holdRejected { 0 };
     std::int64_t processedSamples=0,lastAcceptedSample=-1;
-    enum class TraceResult { accepted=1, hold=2, match=3, silent=4 };
+    enum class TraceResult { accepted=1, hold=2, match=3, silent=4, level=5 };
     static constexpr int traceCapacity=24;
     struct TraceSlot {
         std::atomic<int> serial { 0 }, result { 0 };
-        std::atomic<float> timeMs { 0.f }, gapMs { -1.f }, match { -1.f }, levelDb { -160.f };
+        std::atomic<float> timeMs { 0.f }, gapMs { -1.f }, match { -1.f }, levelDb { -160.f }, floorDb { lm18::noLevel };
     };
     std::array<TraceSlot,traceCapacity> trace {};
     std::atomic<int> traceLatest { 0 },traceFloor { 0 };
-    void recordTrace(TraceResult,float score,float level,float gap);
+    void recordTrace(TraceResult,float score,float level,float gap,float floorDb=lm18::noLevel);
     double hostSampleRate = 48000.0;
     int noteOffCountdown = -1;
     int activeNote = 38, activeChannel = 1;
