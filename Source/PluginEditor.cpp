@@ -67,7 +67,6 @@ void AdaptiveTriggerAudioProcessorEditor::refreshSamples()
     displayedFiles.clear();
     if(currentFolder.isDirectory())
         displayedFiles=currentFolder.findChildFiles(juce::File::findFiles,false,"*.wav");
-    displayedFiles.sort();
     const auto selected=processor.getSampleFile();
     int selectedId=0;
     for(int i=0;i<displayedFiles.size();++i) {
