@@ -26,9 +26,9 @@ AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(Adaptiv
     traceView.setFont(juce::Font(juce::Font::getDefaultMonospacedFontName(),13.f,juce::Font::plain));
     traceView.setColour(juce::TextEditor::backgroundColourId,juce::Colour(0xff17191c));
     clearTraceButton.onClick=[this] { processor.clearTrace(); timerCallback(); };
-    const char* labels[]={"THRESHOLD","MATCH","RETRIGGER","VOLUME","PITCH","CHANNEL","NOTE"};
-    const char* ids[]={"threshold","match","retrigger","volume","pitch","channel","note"};
-    for(int i=0;i<7;++i) {
+    const char* labels[]={"THRESHOLD","MATCH","RETRIGGER","VOLUME","PITCH","CHANNEL","NOTE","BLEND"};
+    const char* ids[]={"threshold","match","retrigger","volume","pitch","channel","note","blend"};
+    for(int i=0;i<8;++i) {
         auto& k=knobs[(size_t)i];
         addAndMakeVisible(k);
         k.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
@@ -41,12 +41,18 @@ AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(Adaptiv
         label.setColour(juce::Label::textColourId,juce::Colours::lightgrey);
         addAndMakeVisible(label);
     }
+    knobs[7].setTextValueSuffix(" %");
+    knobs[7].setTooltip("0% original, 100% sample only");
     midiAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"midiOn",midiOn);
     sampleAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"sampleOn",sampleOn);
     polarityAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"polarity",polarity);
     matchAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"matchOn",matchOn);
     flamAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"flamMode",flamMode);
-    learnButton.onClick=[this] { processor.beginLearning(); };
+    learnButton.onClick=[this] {
+        if(processor.isLearning()) processor.finishLearning();
+        else processor.beginLearning();
+        timerCallback();
+    };
     resetButton.onClick=[this] { processor.resetLearning(); };
     currentFolder=p.getSampleFolder();
     folderButton.onClick=[this] { chooseFolder(); };
@@ -155,6 +161,8 @@ void AdaptiveTriggerAudioProcessorEditor::timerCallback()
         flashUntil=juce::Time::getMillisecondCounterHiRes()+150.0;
     }
     lamp.setActive(juce::Time::getMillisecondCounterHiRes()<flashUntil);
+    learnButton.setButtonText(processor.isLearning()?"FINISH":"LEARN");
+    learnButton.setEnabled(!processor.isLearning() || processor.getLearnedCount()>=lm18::minLevelExamples);
     learnStatus.setText(processor.isLearning()?"LEARNING "+juce::String(processor.getLearnedCount())+"/8":
                        "LEARNED "+juce::String(processor.getLearnedCount())+"/8",juce::dontSendNotification);
     diagnosticStatus.setText("Candidates: "+juce::String(processor.getCandidateCount())
@@ -166,9 +174,8 @@ void AdaptiveTriggerAudioProcessorEditor::timerCallback()
         +"     Templates: "+juce::String(processor.getIndividualTemplateCount()),juce::dontSendNotification);
     const int levelCount=processor.getLevelLearnedCount();
     juce::String levelText;
-    if(processor.isLearning()) levelText="Learning levels: "+juce::String(levelCount)+"/8";
-    else if(!levelOn.getToggleState()) levelText="Level gate OFF";
-    else if(!processor.isLevelGateActive()) levelText="LEARN required (no level profile)";
+    if(!levelOn.getToggleState()) levelText="Level gate OFF";
+    else if(!processor.isLevelGateActive()) levelText=processor.isLearning()?"Waiting for first hit":"LEARN required (no level profile)";
     else levelText="Ref: "+juce::String(processor.getLearnedLevelDb(),1)+" dBFS   Floor: "
                      +juce::String(processor.getLevelFloorDb(),1)+" dBFS";
     levelStatus.setText(levelText,juce::dontSendNotification);
@@ -187,7 +194,7 @@ void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(22.f);
     g.drawText("LM18 - ADAPTIVE TRIGGER",22,12,580,40,juce::Justification::centredLeft);
     g.setFont(13.f);
-    g.drawText("V0.5",700,18,65,30,juce::Justification::centredRight);
+    g.drawText("V0.6",700,18,65,30,juce::Justification::centredRight);
     g.setColour(juce::Colour(0xff52565a));
     g.drawRoundedRectangle(16.f,65.f,748.f,305.f,6.f,1.f);
     g.drawRoundedRectangle(16.f,381.f,748.f,91.f,6.f,1.f);
@@ -237,9 +244,10 @@ void AdaptiveTriggerAudioProcessorEditor::resized()
     folderStatus.setBounds(494,510,254,28);
     sampleList.setBounds(31,565,265,28);
     sampleStatus.setBounds(31,601,265,28);
-    for(int i=3;i<5;++i) {
-        const int x=330+(i-3)*195;
-        knobLabels[(size_t)i].setBounds(x,554,140,21);
-        knobs[(size_t)i].setBounds(x+20,575,110,74);
+    const int sampleKnobs[]={3,4,7};
+    for(int j=0;j<3;++j) {
+        const int i=sampleKnobs[j],x=308+j*145;
+        knobLabels[(size_t)i].setBounds(x,554,132,21);
+        knobs[(size_t)i].setBounds(x+16,575,100,74);
     }
 }

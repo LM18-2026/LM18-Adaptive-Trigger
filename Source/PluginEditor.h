@@ -35,9 +35,9 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelToleranceAttachment;
     juce::TextEditor traceView;
     juce::String lastTrace;
-    std::array<juce::Slider,7> knobs;
-    std::array<juce::Label,7> knobLabels;
-    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,7> knobAttachments;
+    std::array<juce::Slider,8> knobs;
+    std::array<juce::Label,8> knobLabels;
+    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,8> knobAttachments;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment, sampleAttachment, polarityAttachment, matchAttachment, flamAttachment, levelAttachment;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Array<juce::File> displayedFiles;

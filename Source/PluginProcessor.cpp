@@ -27,6 +27,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdaptiveTriggerAudioProcesso
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"midiOn",1}, "MIDI On", true));
     p.push_back(std::make_unique<juce::AudioParameterInt>(juce::ParameterID{"channel",1}, "MIDI Channel", 1,16,1));
     p.push_back(std::make_unique<juce::AudioParameterInt>(juce::ParameterID{"note",1}, "MIDI Note", 0,127,38));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"blend",1}, "Sample Blend %", Range(0.f,100.f,0.1f), 50.f));
     return { p.begin(),p.end() };
 }
 
@@ -67,6 +68,9 @@ void AdaptiveTriggerAudioProcessor::prepareToPlay(double sr, int)
     traceFloor.store(traceLatest.load());
     noteOffCountdown=-1;
     for (auto& v:voices) v={};
+    sampleBlend.reset(sr,0.010);
+    const auto sample=std::atomic_load_explicit(&sampleAudio,std::memory_order_acquire);
+    sampleBlend.setCurrentAndTargetValue(sample && param(parameters,"sampleOn")>0.5f ? param(parameters,"blend")*0.01f : 0.f);
     setLatencySamples(delayLength);
 }
 
@@ -133,6 +137,39 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
     const float rmsDb=juce::Decibels::gainToDecibels(juce::jmax(rms,minimumSignal),-160.f);
     const bool learningNow=learning.load();
     const int count=learnedCount.load();
+    // Guard the training set itself. Previously bleed could enter the learned
+    // profiles and lower the median before the gate ever became active.
+    const int levels=levelCount.load();
+    const int minimumExamples=learningNow?1:lm18::minLevelExamples;
+    const bool useLevel=param(parameters,"levelOn")>0.5f && levels>=minimumExamples;
+    const float referenceDb=getLearnedLevelDb();
+    const float toleranceDb=param(parameters,"levelTolerance");
+    const float floorDb=useLevel?referenceDb-toleranceDb:lm18::noLevel;
+
+    auto cosine=[&bands](const auto& reference) {
+        float dot=0.f,magnitude=0.f;
+        for(int b=0;b<bandCount;++b) {
+            const float ref=reference[(size_t)b].load();
+            dot+=ref*bands[(size_t)b];
+            magnitude+=ref*ref;
+        }
+        return juce::jlimit(0.f,1.f,magnitude>minimumSignal?dot/std::sqrt(magnitude):0.f);
+    };
+    float similarity=1.f;
+    if(count>0) {
+        similarity=cosine(templateBands);
+        const int entries=juce::jlimit(0,8,individualCount.load());
+        for(int k=0;k<entries;++k)
+            similarity=juce::jmax(similarity,cosine(individualTemplates[(size_t)k]));
+    }
+    const float score=similarity*100.f;
+    lastMatch.store(score);
+    if(!lm18::passesLevel(rmsDb,referenceDb,toleranceDb,useLevel,levels,minimumExamples)) {
+        rejected.fetch_add(1);
+        levelRejected.fetch_add(1);
+        recordTrace(TraceResult::level,score,rms,gapMs,floorDb);
+        return;
+    }
     if(learningNow && count<8) {
         for(int b=0;b<bandCount;++b) {
             const float old=templateBands[(size_t)b].load();
@@ -146,35 +183,6 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
         if(count+1>=8) learning.store(false);
     }
 
-    auto cosine=[&bands](const auto& reference) {
-        float dot=0.f,magnitude=0.f;
-        for(int b=0;b<bandCount;++b) {
-            const float ref=reference[(size_t)b].load();
-            dot+=ref*bands[(size_t)b];
-            magnitude+=ref*ref;
-        }
-        return juce::jlimit(0.f,1.f,magnitude>minimumSignal?dot/std::sqrt(magnitude):0.f);
-    };
-    float similarity=1.f;
-    if(learnedCount.load()>0) {
-        similarity=cosine(templateBands);
-        const int entries=juce::jlimit(0,8,individualCount.load());
-        for(int k=0;k<entries;++k)
-            similarity=juce::jmax(similarity,cosine(individualTemplates[(size_t)k]));
-    }
-    const float score=similarity*100.f;
-    lastMatch.store(score);
-    const int levels=levelCount.load();
-    const bool useLevel=!learningNow && param(parameters,"levelOn")>0.5f && levels>=lm18::minLevelExamples;
-    const float referenceDb=getLearnedLevelDb();
-    const float toleranceDb=param(parameters,"levelTolerance");
-    const float floorDb=useLevel?referenceDb-toleranceDb:lm18::noLevel;
-    if(!lm18::passesLevel(rmsDb,referenceDb,toleranceDb,useLevel,levels)) {
-        rejected.fetch_add(1);
-        levelRejected.fetch_add(1);
-        recordTrace(TraceResult::level,score,rms,gapMs,floorDb);
-        return;
-    }
     if(learningNow || param(parameters,"matchOn")<0.5f || score>=param(parameters,"match")) {
         trigger(offset,rms,midi,sample);
         recordTrace(TraceResult::accepted,score,rms,gapMs,floorDb);
@@ -203,7 +211,7 @@ float AdaptiveTriggerAudioProcessor::getLearnedLevelDb() const
 
 bool AdaptiveTriggerAudioProcessor::isLevelGateActive()
 {
-    return !learning.load() && levelCount.load()>=lm18::minLevelExamples
+    return levelCount.load()>=(learning.load()?1:lm18::minLevelExamples)
            && param(parameters,"levelOn")>0.5f;
 }
 
@@ -277,7 +285,7 @@ void AdaptiveTriggerAudioProcessor::trigger(int offset,float level,juce::MidiBuf
     }
 }
 
-void AdaptiveTriggerAudioProcessor::renderVoices(juce::AudioBuffer<float>& buffer,int index)
+void AdaptiveTriggerAudioProcessor::renderVoices(juce::AudioBuffer<float>& buffer,int index,float wetGain)
 {
     for(auto& v:voices) {
         if(!v.data) continue;
@@ -289,7 +297,7 @@ void AdaptiveTriggerAudioProcessor::renderVoices(juce::AudioBuffer<float>& buffe
             const int sourceChannel=juce::jmin(ch,v.data->audio.getNumChannels()-1);
             const float a=v.data->audio.getSample(sourceChannel,pos);
             const float b=v.data->audio.getSample(sourceChannel,pos+1);
-            buffer.addSample(ch,index,(a+(b-a)*fraction)*v.gain);
+            buffer.addSample(ch,index,(a+(b-a)*fraction)*v.gain*wetGain);
         }
         v.position+=v.increment;
     }
@@ -315,6 +323,7 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     const int n=buffer.getNumSamples(),channels=juce::jmin(2,buffer.getNumChannels());
     if(delayLength<1 || channels<1) return;
     const auto sample=std::atomic_load_explicit(&sampleAudio,std::memory_order_acquire);
+    sampleBlend.setTargetValue(sample && param(parameters,"sampleOn")>0.5f ? param(parameters,"blend")*0.01f : 0.f);
     const float thresholdGain=juce::Decibels::decibelsToGain(param(parameters,"threshold"));
     const float thresholdPower=thresholdGain*thresholdGain;
     for(int i=0;i<n;++i) {
@@ -336,13 +345,14 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
 
         // Delay the dry signal by the reported latency; wet starts and MIDI use
         // the same output position. Cubase can compensate the audio latency.
+        const float wetGain=sampleBlend.getNextValue();
         for(int ch=0;ch<channels;++ch) {
             const float dry=dryDelay.getSample(ch,delayPosition);
             dryDelay.setSample(ch,delayPosition,ch==0?left:right);
-            buffer.setSample(ch,i,dry);
+            buffer.setSample(ch,i,dry*(1.f-wetGain));
         }
         if(++delayPosition>=delayLength) delayPosition=0;
-        renderVoices(buffer,i);
+        renderVoices(buffer,i,wetGain);
         ++processedSamples;
     }
 }
@@ -439,14 +449,14 @@ void AdaptiveTriggerAudioProcessor::setStateInformation(const void* ptr,int byte
     levelCount.store(levels);
     for(auto old=tree.getChildWithName("LearnProfile");old.isValid();old=tree.getChildWithName("LearnProfile"))
         tree.removeChild(old,nullptr);
-    for(const auto* id:{"matchOn","flamMode","levelOn","levelTolerance"}) {
+    for(const auto* id:{"matchOn","flamMode","levelOn","levelTolerance","blend"}) {
         bool found=false;
         for(const auto child:tree)
             if(child.getProperty("id").toString()==id) { found=true; break; }
         if(!found) {
             juce::ValueTree item("PARAM");
             item.setProperty("id",id,nullptr);
-            item.setProperty("value",juce::String(id)=="levelTolerance"?9.f:1.f,nullptr);
+            item.setProperty("value",juce::String(id)=="blend"?50.f:juce::String(id)=="levelTolerance"?9.f:1.f,nullptr);
             tree.addChild(item,-1,nullptr);
         }
     }

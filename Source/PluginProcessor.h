@@ -33,6 +33,7 @@ public:
 
     juce::AudioProcessorValueTreeState parameters;
     void beginLearning();
+    void finishLearning() { learning.store(false); }
     void resetLearning();
     bool isLearning() const { return learning.load(); }
     int getLearnedCount() const { return learnedCount.load(); }
@@ -63,6 +64,7 @@ private:
     juce::dsp::FFT fft { 10 };
     TransientDetector detector;
     juce::AudioBuffer<float> dryDelay;
+    juce::SmoothedValue<float> sampleBlend;
     std::vector<char> pendingOnsets;
     std::array<float, fftSize> featureWindow {};
     std::array<float, fftSize * 2> fftWork {};
@@ -110,7 +112,7 @@ private:
 
     void analyse(int sampleOffset, int channels, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
     void trigger(int sampleOffset, float level, juce::MidiBuffer&, const std::shared_ptr<const SampleData>&);
-    void renderVoices(juce::AudioBuffer<float>&, int sampleOffset);
+    void renderVoices(juce::AudioBuffer<float>&, int sampleOffset,float wetGain);
     void handleAsyncUpdate() override;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AdaptiveTriggerAudioProcessor)
 };

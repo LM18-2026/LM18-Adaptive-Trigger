@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LM18AdaptiveTrigger VERSION 0.5.0 LANGUAGES CXX)
+project(LM18AdaptiveTrigger VERSION 0.6.0 LANGUAGES CXX)
 include(FetchContent)
 FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.10 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(JUCE)

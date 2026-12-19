@@ -14,8 +14,8 @@ inline float medianLevel(std::array<float,8> values,int count) noexcept
     return count%2==1?values[(std::size_t)mid]:0.5f*(values[(std::size_t)(mid-1)]+values[(std::size_t)mid]);
 }
 inline bool passesLevel(float levelDb,float referenceDb,float toleranceDb,
-                        bool enabled,int count) noexcept
+                        bool enabled,int count,int minimumExamples=minLevelExamples) noexcept
 {
-    return !enabled || count<minLevelExamples || levelDb>=referenceDb-toleranceDb;
+    return !enabled || count<minimumExamples || levelDb>=referenceDb-toleranceDb;
 }
 }
