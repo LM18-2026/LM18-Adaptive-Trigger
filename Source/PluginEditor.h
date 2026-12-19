@@ -11,6 +11,7 @@ public:
     void resized() override;
 private:
     class TriggerLamp final : public juce::Component {
+        bool active = false;
     public:
         void setActive(bool on) { if(active!=on){ active=on; repaint(); } }
         void paint(juce::Graphics& g) override {
