@@ -286,6 +286,11 @@ void AdaptiveTriggerAudioProcessor::handleAsyncUpdate()
     if(f.existsAsFile()) loadSample(f);
 }
 
+juce::AudioProcessorEditor* AdaptiveTriggerAudioProcessor::createEditor()
+{
+    return new AdaptiveTriggerAudioProcessorEditor(*this);
+}
+
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new AdaptiveTriggerAudioProcessor();
