@@ -16,6 +16,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdaptiveTriggerAudioProcesso
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"threshold",1}, "Threshold", Range(-60.f,0.f,0.1f), -40.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"match",1}, "Match", Range(0.f,100.f,0.1f), 85.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"retrigger",1}, "Retrigger ms", Range(1.f,300.f,0.1f), 15.f));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"matchOn",1}, "Spectral Match", true));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"flamMode",1}, "Flam Mode", true));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"volume",1}, "Sample Volume dB", Range(-60.f,18.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"pitch",1}, "Sample Pitch", Range(-12.f,12.f,0.1f), 0.f));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"polarity",1}, "Invert sample polarity", false));
@@ -32,6 +34,7 @@ AdaptiveTriggerAudioProcessor::AdaptiveTriggerAudioProcessor()
   parameters(*this,nullptr,"PARAMETERS",makeLayout())
 {
     for (auto& b : templateBands) b.store(0.f);
+    for(auto& hit:individualTemplates) for(auto& b:hit) b.store(0.f);
     audioFormats.registerBasicFormats();
 }
 
@@ -55,7 +58,10 @@ void AdaptiveTriggerAudioProcessor::prepareToPlay(double sr, int)
     for(int j=0;j<featureLength;++j)
         featureWindow[(size_t)j]=0.5f*(1.f+std::cos(juce::MathConstants<float>::pi
                                        *j/juce::jmax(1,featureLength-1)));
-    delayPosition=retriggerSamples=0;
+    delayPosition=0;
+    processedSamples=0;
+    lastAcceptedSample=-1;
+    traceFloor.store(traceLatest.load());
     noteOffCountdown=-1;
     for (auto& v:voices) v={};
     setLatencySamples(delayLength);
@@ -77,8 +83,15 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
     const std::shared_ptr<const SampleData>& sample)
 {
     candidates.fetch_add(1);
-    // Retrigger time applies only to actual accepted hits, never rejected bleed.
-    if(retriggerSamples>0) { rejected.fetch_add(1); return; }
+    const auto gapSamples=lastAcceptedSample<0?-1:processedSamples-lastAcceptedSample;
+    const float gapMs=gapSamples<0?-1.f:(float)(gapSamples*1000.0/hostSampleRate);
+    const auto minimumGap=(std::int64_t)std::lround(hostSampleRate*getEffectiveRetriggerMs()*0.001);
+    if(gapSamples>=0 && gapSamples<minimumGap) {
+        rejected.fetch_add(1);
+        holdRejected.fetch_add(1);
+        recordTrace(TraceResult::hold,-1.f,0.f,gapMs);
+        return;
+    }
 
     // The delay ring still contains the original onset and its subsequent audio.
     // Analyse only this onset-aligned window; the FFT never creates new candidates.
@@ -107,7 +120,11 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
     float norm=0.f;
     for(auto& b:bands) { b=std::sqrt(b); norm+=b*b; }
     norm=std::sqrt(norm);
-    if(norm<=minimumSignal) { rejected.fetch_add(1); return; }
+    if(norm<=minimumSignal) {
+        rejected.fetch_add(1);
+        recordTrace(TraceResult::silent,-1.f,rms,gapMs);
+        return;
+    }
     for(auto& b:bands) b/=norm;
 
     const bool learningNow=learning.load();
@@ -116,29 +133,84 @@ void AdaptiveTriggerAudioProcessor::analyse(int offset,int channels,juce::MidiBu
         for(int b=0;b<bandCount;++b) {
             const float old=templateBands[(size_t)b].load();
             templateBands[(size_t)b].store((old*count+bands[(size_t)b])/(count+1));
+            individualTemplates[(size_t)count][(size_t)b].store(bands[(size_t)b]);
         }
+        individualCount.store(count+1);
         learnedCount.store(count+1);
         if(count+1>=8) learning.store(false);
     }
 
-    float similarity=1.f;
-    if(learnedCount.load()>0) {
+    auto cosine=[&bands](const auto& reference) {
         float dot=0.f,magnitude=0.f;
         for(int b=0;b<bandCount;++b) {
-            const float ref=templateBands[(size_t)b].load();
+            const float ref=reference[(size_t)b].load();
             dot+=ref*bands[(size_t)b];
             magnitude+=ref*ref;
         }
-        similarity=magnitude>minimumSignal?dot/std::sqrt(magnitude):0.f;
-        similarity=juce::jlimit(0.f,1.f,similarity);
+        return juce::jlimit(0.f,1.f,magnitude>minimumSignal?dot/std::sqrt(magnitude):0.f);
+    };
+    float similarity=1.f;
+    if(learnedCount.load()>0) {
+        similarity=cosine(templateBands);
+        const int entries=juce::jlimit(0,8,individualCount.load());
+        for(int k=0;k<entries;++k)
+            similarity=juce::jmax(similarity,cosine(individualTemplates[(size_t)k]));
     }
-    lastMatch.store(similarity*100.f);
-    if(learningNow || similarity*100.f>=param(parameters,"match")) {
+    const float score=similarity*100.f;
+    lastMatch.store(score);
+    if(learningNow || param(parameters,"matchOn")<0.5f || score>=param(parameters,"match")) {
         trigger(offset,rms,midi,sample);
-        retriggerSamples=(int)std::lround(hostSampleRate*param(parameters,"retrigger")*0.001f);
+        recordTrace(TraceResult::accepted,score,rms,gapMs);
+        lastAcceptedSample=processedSamples;
     } else {
         rejected.fetch_add(1);
+        matchRejected.fetch_add(1);
+        recordTrace(TraceResult::match,score,rms,gapMs);
     }
+}
+
+float AdaptiveTriggerAudioProcessor::getEffectiveRetriggerMs()
+{
+    const float requested=param(parameters,"retrigger");
+    // Flam mode limits the hard hold but retains attack and spectral checks.
+    return param(parameters,"flamMode")>0.5f?juce::jmin(requested,25.f):requested;
+}
+
+void AdaptiveTriggerAudioProcessor::recordTrace(TraceResult result,float score,float level,float gap)
+{
+    const int serial=traceLatest.load(std::memory_order_relaxed)+1;
+    auto& slot=trace[(size_t)((serial-1)%traceCapacity)];
+    slot.serial.store(-serial);
+    slot.timeMs.store((float)((processedSamples-delayLength)*1000.0/hostSampleRate));
+    slot.gapMs.store(gap);
+    slot.match.store(score);
+    slot.levelDb.store(juce::Decibels::gainToDecibels(juce::jmax(level,minimumSignal),-160.f));
+    slot.result.store((int)result);
+    slot.serial.store(serial);
+    traceLatest.store(serial);
+}
+
+juce::String AdaptiveTriggerAudioProcessor::getTraceText() const
+{
+    const int newest=traceLatest.load();
+    const int oldest=juce::jmax(traceFloor.load()+1,newest-traceCapacity+1);
+    juce::String result="ONSET ms     GAP ms      MATCH %     RMS dB      RESULT\n";
+    for(int serial=newest;serial>=oldest && serial>0;--serial) {
+        const auto& slot=trace[(size_t)((serial-1)%traceCapacity)];
+        if(slot.serial.load()!=serial) continue;
+        const float time=slot.timeMs.load(),gap=slot.gapMs.load(),match=slot.match.load(),level=slot.levelDb.load();
+        const auto decision=(TraceResult)slot.result.load();
+        if(slot.serial.load()!=serial) continue;
+        const auto number=[](float v,int width) { return juce::String(v,1).paddedLeft(' ',width); };
+        const auto missing=[](int width) { return juce::String("--").paddedLeft(' ',width); };
+        const char* status=decision==TraceResult::accepted?"TRIGGER":
+                           decision==TraceResult::hold?"HOLD":
+                           decision==TraceResult::match?"MATCH REJECT":"NO SPECTRUM";
+        result+=number(time,10)+" "+(gap>=0.f?number(gap,11):missing(11))+" "
+             +(match>=0.f?number(match,12):missing(12))+" "
+             +(decision==TraceResult::hold?missing(11):number(level,11))+"  "+status+"\n";
+    }
+    return result;
 }
 
 void AdaptiveTriggerAudioProcessor::trigger(int offset,float level,juce::MidiBuffer& midi,
@@ -189,11 +261,13 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     midi.clear();
     if(resetRequested.exchange(false)) {
         learnedCount.store(0);
+        individualCount.store(0);
         lastMatch.store(0.f);
         for(auto& b:templateBands) b.store(0.f);
+        for(auto& hit:individualTemplates) for(auto& b:hit) b.store(0.f);
         detector.reset();
         std::fill(pendingOnsets.begin(),pendingOnsets.end(),0);
-        retriggerSamples=0;
+        lastAcceptedSample=-1;
     }
 
     const int n=buffer.getNumSamples(),channels=juce::jmin(2,buffer.getNumChannels());
@@ -204,7 +278,6 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     for(int i=0;i<n;++i) {
         const float left=buffer.getSample(0,i);
         const float right=channels==2?buffer.getSample(1,i):left;
-        if(retriggerSamples>0) --retriggerSamples;
         if(noteOffCountdown>=0 && --noteOffCountdown<=0) {
             midi.addEvent(juce::MidiMessage::noteOff(activeChannel,activeNote),i);
             noteOffCountdown=-1;
@@ -228,6 +301,7 @@ void AdaptiveTriggerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
         }
         if(++delayPosition>=delayLength) delayPosition=0;
         renderVoices(buffer,i);
+        ++processedSamples;
     }
 }
 
@@ -280,10 +354,16 @@ void AdaptiveTriggerAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
     for(auto old=state.getChildWithName("LearnProfile");old.isValid();old=state.getChildWithName("LearnProfile"))
         state.removeChild(old,nullptr);
     juce::ValueTree profile("LearnProfile");
-    profile.setProperty("version",3,nullptr);
+    profile.setProperty("version",4,nullptr);
     profile.setProperty("count",learnedCount.load(),nullptr);
     for(int i=0;i<bandCount;++i)
         profile.setProperty("b"+juce::String(i),templateBands[(size_t)i].load(),nullptr);
+    const int entries=individualCount.load();
+    profile.setProperty("individualCount",entries,nullptr);
+    for(int k=0;k<entries;++k)
+        for(int b=0;b<bandCount;++b)
+            profile.setProperty("h"+juce::String(k)+"b"+juce::String(b),
+                individualTemplates[(size_t)k][(size_t)b].load(),nullptr);
     state.addChild(profile,-1,nullptr);
     if(auto xml=state.createXml()) copyXmlToBinary(*xml,dest);
 }
@@ -296,12 +376,30 @@ void AdaptiveTriggerAudioProcessor::setStateInformation(const void* ptr,int byte
     if(!tree.isValid()) return;
     const auto profile=tree.getChildWithName("LearnProfile");
     learning.store(false);
-    const bool compatible=profile.isValid() && (int)profile.getProperty("version",0)==3;
+    const int version=profile.isValid()?(int)profile.getProperty("version",0):0;
+    const bool compatible=version==3 || version==4;
     learnedCount.store(compatible?juce::jlimit(0,8,(int)profile.getProperty("count",0)):0);
     for(int i=0;i<bandCount;++i)
         templateBands[(size_t)i].store(compatible?(float)profile.getProperty("b"+juce::String(i),0.f):0.f);
+    const int entries=version==4?juce::jlimit(0,8,(int)profile.getProperty("individualCount",0)):0;
+    for(int k=0;k<8;++k)
+        for(int b=0;b<bandCount;++b)
+            individualTemplates[(size_t)k][(size_t)b].store(k<entries?
+                (float)profile.getProperty("h"+juce::String(k)+"b"+juce::String(b),0.f):0.f);
+    individualCount.store(entries);
     for(auto old=tree.getChildWithName("LearnProfile");old.isValid();old=tree.getChildWithName("LearnProfile"))
         tree.removeChild(old,nullptr);
+    for(const auto* id:{"matchOn","flamMode"}) {
+        bool found=false;
+        for(const auto child:tree)
+            if(child.getProperty("id").toString()==id) { found=true; break; }
+        if(!found) {
+            juce::ValueTree item("PARAM");
+            item.setProperty("id",id,nullptr);
+            item.setProperty("value",1.f,nullptr);
+            tree.addChild(item,-1,nullptr);
+        }
+    }
     {
         const juce::ScopedLock lock(filePathLock);
         folderPath=tree.getProperty("sampleFolder").toString();

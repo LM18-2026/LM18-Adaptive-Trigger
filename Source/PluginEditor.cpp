@@ -3,15 +3,22 @@
 AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(AdaptiveTriggerAudioProcessor& p)
 : juce::AudioProcessorEditor(&p), processor(p)
 {
-    setSize(780,620);
+    setSize(780,840);
     addAndMakeVisible(lamp);
-    for(auto* b:{&learnButton,&resetButton,&folderButton,&fileButton}) addAndMakeVisible(*b);
-    for(auto* b:{&midiOn,&sampleOn,&polarity}) addAndMakeVisible(*b);
-    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus,&sampleStatus}) {
+    for(auto* b:{&learnButton,&resetButton,&folderButton,&fileButton,&clearTraceButton}) addAndMakeVisible(*b);
+    for(auto* b:{&midiOn,&sampleOn,&polarity,&matchOn,&flamMode}) addAndMakeVisible(*b);
+    for(auto* l:{&learnStatus,&diagnosticStatus,&folderStatus,&sampleStatus,&effectiveHold}) {
         addAndMakeVisible(*l);
         l->setColour(juce::Label::textColourId,juce::Colours::lightgrey);
     }
     addAndMakeVisible(sampleList);
+    addAndMakeVisible(traceView);
+    traceView.setMultiLine(true);
+    traceView.setReadOnly(true);
+    traceView.setScrollbarsShown(true);
+    traceView.setFont(juce::Font(juce::Font::getDefaultMonospacedFontName(),13.f,juce::Font::plain));
+    traceView.setColour(juce::TextEditor::backgroundColourId,juce::Colour(0xff17191c));
+    clearTraceButton.onClick=[this] { processor.clearTrace(); timerCallback(); };
     const char* labels[]={"THRESHOLD","MATCH","RETRIGGER","VOLUME","PITCH","CHANNEL","NOTE"};
     const char* ids[]={"threshold","match","retrigger","volume","pitch","channel","note"};
     for(int i=0;i<7;++i) {
@@ -30,6 +37,8 @@ AdaptiveTriggerAudioProcessorEditor::AdaptiveTriggerAudioProcessorEditor(Adaptiv
     midiAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"midiOn",midiOn);
     sampleAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"sampleOn",sampleOn);
     polarityAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"polarity",polarity);
+    matchAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"matchOn",matchOn);
+    flamAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.parameters,"flamMode",flamMode);
     learnButton.onClick=[this] { processor.beginLearning(); };
     resetButton.onClick=[this] { processor.resetLearning(); };
     currentFolder=p.getSampleFolder();
@@ -142,9 +151,17 @@ void AdaptiveTriggerAudioProcessorEditor::timerCallback()
     learnStatus.setText(processor.isLearning()?"LEARNING "+juce::String(processor.getLearnedCount())+"/8":
                        "LEARNED "+juce::String(processor.getLearnedCount())+"/8",juce::dontSendNotification);
     diagnosticStatus.setText("Candidates: "+juce::String(processor.getCandidateCount())
-        +"     Triggers: "+juce::String(count)
-        +"     Rejected: "+juce::String(processor.getRejectedCount())
-        +"     Match: "+juce::String(processor.getLastMatch(),1)+" %",juce::dontSendNotification);
+        +"   Triggers: "+juce::String(count)
+        +"   Hold rejects: "+juce::String(processor.getHoldRejectedCount())
+        +"   Match rejects: "+juce::String(processor.getMatchRejectedCount()),juce::dontSendNotification);
+    effectiveHold.setText("Match: "+juce::String(processor.getLastMatch(),1)+" %"
+        +"     Effective retrigger: "+juce::String(processor.getEffectiveRetriggerMs(),1)+" ms"
+        +"     Templates: "+juce::String(processor.getIndividualTemplateCount()),juce::dontSendNotification);
+    const auto newTrace=processor.getTraceText();
+    if(newTrace!=lastTrace) {
+        traceView.setText(newTrace,false);
+        lastTrace=newTrace;
+    }
 }
 
 void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
@@ -154,16 +171,18 @@ void AdaptiveTriggerAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(22.f);
     g.drawText("LM18 - ADAPTIVE TRIGGER",22,12,580,40,juce::Justification::centredLeft);
     g.setFont(13.f);
-    g.drawText("V0.3",700,18,65,30,juce::Justification::centredRight);
+    g.drawText("V0.4",700,18,65,30,juce::Justification::centredRight);
     g.setColour(juce::Colour(0xff52565a));
     g.drawRoundedRectangle(16.f,65.f,748.f,250.f,6.f,1.f);
     g.drawRoundedRectangle(16.f,326.f,748.f,91.f,6.f,1.f);
     g.drawRoundedRectangle(16.f,428.f,748.f,176.f,6.f,1.f);
+    g.drawRoundedRectangle(16.f,615.f,748.f,209.f,6.f,1.f);
     g.setColour(juce::Colour(0xffaeb9c4));
     g.setFont(13.f);
     g.drawText("DETECTION",28,68,200,20,juce::Justification::centredLeft);
     g.drawText("MIDI OUTPUT",28,330,200,20,juce::Justification::centredLeft);
     g.drawText("SAMPLE PLAYER",28,432,200,20,juce::Justification::centredLeft);
+    g.drawText("EVENT LOG  (newest first; time since processing start)",28,620,510,24,juce::Justification::centredLeft);
 }
 
 void AdaptiveTriggerAudioProcessorEditor::resized()
@@ -172,7 +191,12 @@ void AdaptiveTriggerAudioProcessorEditor::resized()
     learnButton.setBounds(181,108,95,32);
     resetButton.setBounds(287,108,95,32);
     learnStatus.setBounds(395,109,270,30);
-    diagnosticStatus.setBounds(178,157,552,32);
+    diagnosticStatus.setBounds(178,144,570,24);
+    effectiveHold.setBounds(178,166,570,24);
+    matchOn.setBounds(382,191,155,20);
+    flamMode.setBounds(566,191,135,20);
+    clearTraceButton.setBounds(638,620,110,26);
+    traceView.setBounds(28,651,724,163);
 
     for(int i=0;i<3;++i) {
         const int x=194+i*185;
